@@ -1,0 +1,37 @@
+# PlatformIO build outputs
+.pio/
+.pioenvs/
+.piolibdeps/
+build/
+
+# ESP-IDF generated configuration
+sdkconfig
+sdkconfig.old
+sdkconfig.*
+!sdkconfig.defaults
+!sdkconfig.defaults.*
+
+# Local tool/package workarounds
+vendor/
+
+# Credentials and local environment
+.env
+.env.*
+!.env.example
+wifi_secrets.h
+
+# Firmware binaries, maps, and flash/NVS dumps
+*.bin
+*.elf
+*.map
+*.img
+*.uf2
+*.dump
+*.nvs
+
+# Editor and Python noise
+.vscode/
+.idea/
+__pycache__/
+*.py[cod]
+.DS_Store

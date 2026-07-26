@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Kevin Hagy
+
+import argparse
+import binascii
+import glob
+import os
+import struct
+import subprocess
+import sys
+import time
+
+import serial
+
+MARKER = b"ESP32-WIFI-DONGLE PROVISION 1\n"
+OK = b"ESP32-WIFI-DONGLE OK\n"
+ERR = b"ESP32-WIFI-DONGLE ERR\n"
+
+
+def run_nmcli(*args):
+    proc = subprocess.run(
+        ["nmcli", "--escape", "no", *args],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("NetworkManager did not return the requested connection data")
+    return proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
+
+
+def active_wifi_credentials(requested_device=None):
+    connected_devices = []
+    for line in run_nmcli("-t", "-f", "DEVICE,TYPE,STATE", "device", "status").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[1] == "wifi" and parts[2].startswith("connected"):
+            connected_devices.append(parts[0])
+
+    if requested_device is not None:
+        if requested_device not in connected_devices:
+            raise RuntimeError(f"Wi-Fi device is not connected: {requested_device}")
+        device = requested_device
+    elif not connected_devices:
+        raise RuntimeError("no connected Wi-Fi device was found")
+    elif len(connected_devices) > 1:
+        raise RuntimeError(
+            "multiple connected Wi-Fi devices found; pass --wifi-device: "
+            + ", ".join(connected_devices)
+        )
+    else:
+        device = connected_devices[0]
+
+    profile = run_nmcli("-g", "GENERAL.CONNECTION", "device", "show", device)
+    profile_uuid = run_nmcli("-g", "GENERAL.CON-UUID", "device", "show", device)
+    if profile in ("", "--") or profile_uuid in ("", "--"):
+        raise RuntimeError("the connected Wi-Fi device has no NetworkManager profile")
+
+    connection = ("connection", "show", "uuid", profile_uuid)
+    ssid = run_nmcli("-g", "802-11-wireless.ssid", *connection)
+    key_mgmt = run_nmcli("-g", "802-11-wireless-security.key-mgmt", *connection)
+    if key_mgmt in ("", "--"):
+        psk = ""
+    elif key_mgmt not in ("wpa-psk", "sae"):
+        raise RuntimeError(f"unsupported Wi-Fi key management: {key_mgmt}")
+    else:
+        psk = run_nmcli("--show-secrets", "-g", "802-11-wireless-security.psk", *connection)
+        if psk == "--":
+            psk = ""
+
+    if not ssid:
+        raise RuntimeError("the active NetworkManager profile has no SSID")
+    if key_mgmt not in ("", "--") and not psk:
+        raise RuntimeError("the active Wi-Fi secret is not accessible")
+
+    ssid_bytes = ssid.encode("utf-8")
+    psk_bytes = bytearray(psk.encode("utf-8"))
+    if not 1 <= len(ssid_bytes) <= 32:
+        raise RuntimeError("the active SSID is outside the ESP32 1..32-byte limit")
+    if len(psk_bytes) > 64:
+        raise RuntimeError("the active Wi-Fi credential is outside the ESP32 0..64-byte limit")
+    return profile, ssid_bytes, psk_bytes
+
+
+def discover_port():
+    by_target = {}
+    for path in sorted(glob.glob("/dev/serial/by-id/*CP210*")):
+        by_target.setdefault(os.path.realpath(path), path)
+
+    candidates = sorted(by_target.values())
+    if not candidates:
+        raise RuntimeError("no CP2102 serial device found; pass --port PATH")
+    if len(candidates) > 1:
+        raise RuntimeError("multiple CP2102 serial devices found; pass --port PATH: " + ", ".join(candidates))
+    return candidates[0]
+
+
+def assert_port_unlocked(port):
+    tty_name = os.path.basename(os.path.realpath(port))
+    checked = set()
+    for directory in ("/run/lock", "/var/lock"):
+        lock_path = os.path.realpath(os.path.join(directory, f"LCK..{tty_name}"))
+        if lock_path in checked or not os.path.exists(lock_path):
+            continue
+        checked.add(lock_path)
+        try:
+            with open(lock_path, encoding="ascii") as handle:
+                raw_pid = handle.read().strip()
+            pid = int(raw_pid)
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"serial lock file cannot be validated: {lock_path}") from exc
+        raise RuntimeError(f"serial port is locked by process {pid}: {lock_path}")
+
+
+def open_and_reset(port):
+    assert_port_unlocked(port)
+    ser = serial.Serial()
+    ser.port = port
+    ser.baudrate = 115200
+    ser.timeout = 0.1
+    ser.write_timeout = 2
+    ser.exclusive = True
+    ser.dtr = False
+    ser.rts = False
+    try:
+        ser.open()
+        ser.setDTR(False)
+        ser.setRTS(True)
+        time.sleep(0.12)
+        ser.setRTS(False)
+        return ser
+    except Exception:
+        if ser.is_open:
+            ser.close()
+        raise
+
+
+def wait_for(ser, needle, timeout):
+    deadline = time.monotonic() + timeout
+    received = bytearray()
+    while time.monotonic() < deadline:
+        chunk = ser.read(256)
+        if chunk:
+            received.extend(chunk)
+            if needle in received:
+                return True
+            if len(received) > 4096:
+                del received[:-2048]
+    return False
+
+
+def wait_for_response(ser, timeout):
+    deadline = time.monotonic() + timeout
+    received = bytearray()
+    while time.monotonic() < deadline:
+        chunk = ser.read(256)
+        if chunk:
+            received.extend(chunk)
+            if OK in received:
+                return
+            if ERR in received:
+                raise RuntimeError("ESP32 rejected the Wi-Fi configuration")
+            if len(received) > 4096:
+                del received[:-2048]
+    raise RuntimeError("ESP32 did not acknowledge the Wi-Fi configuration")
+
+
+def build_frame(ssid, psk):
+    header = bytes((1, len(ssid), len(psk), 0))
+    payload = header + ssid + bytes(psk)
+    return b"ECFG" + payload + struct.pack("<I", binascii.crc32(payload) & 0xFFFFFFFF)
+
+
+def provision(port, wifi_device=None):
+    profile, ssid, psk = active_wifi_credentials(wifi_device)
+    ser = None
+    try:
+        ser = open_and_reset(port)
+        if not wait_for(ser, MARKER, 12):
+            raise RuntimeError("ESP32 provisioning marker was not received")
+
+        ser.write(build_frame(ssid, psk))
+        ser.flush()
+        wait_for_response(ser, 5)
+    finally:
+        try:
+            if ser is not None:
+                ser.close()
+        finally:
+            for index in range(len(psk)):
+                psk[index] = 0
+
+    print(f"ESP32 Wi-Fi provisioned from active NetworkManager profile: {profile}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Provision the ESP32 USB-serial Wi-Fi PPP adapter")
+    parser.add_argument("--port", help="serial device path; auto-detect one CP2102 when omitted")
+    parser.add_argument(
+        "--wifi-device",
+        help="connected NetworkManager Wi-Fi device; required when more than one is active",
+    )
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise SystemExit("must run as root so NetworkManager can release the stored Wi-Fi secret")
+    try:
+        provision(args.port or discover_port(), args.wifi_device)
+    except Exception as exc:
+        print(f"esp32-wifi-provision: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

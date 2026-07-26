@@ -1,0 +1,21 @@
+@SERIAL_DEVICE@
+921600
+192.168.11.2:192.168.11.1
+local
+lock
+noauth
+nocrtscts
+nodetach
+persist
+maxfail 0
+holdoff 5
+novj
+novjccomp
+noccp
+noipv6
+mtu 1500
+mru 1500
+lcp-echo-interval 10
+lcp-echo-failure 3
+defaultroute
+defaultroute-metric 900
